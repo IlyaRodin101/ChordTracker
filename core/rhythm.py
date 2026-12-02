@@ -174,6 +174,9 @@ def _first_onset_time(
         hop_length=hop_length,
         units="time",
         backtrack=True,
+        # Низкий порог нужен для тихих вступлений: стандартный delta может
+        # пропустить первые 30–40 секунд и вернуть первую громкую атаку.
+        delta=0.01,
     )
     if np.asarray(onsets).size == 0:
         return 0.0
@@ -394,16 +397,16 @@ def build_manual_grid(
 ) -> BeatTrackingResult:
     """Построить ручную сетку долей с постоянным темпом.
 
-    Если ``first_beat`` не задан, сетка начинается с нуля. Это предсказуемо
-    для треков, которые стартуют с сильной доли; для записи с паузой или
-    затактом время первой доли можно передать явно.
+    Если ``first_beat`` не задан, сетка начинается с первой заметной атаки
+    ударной части. Для записи с паузой или затактом время первой доли можно
+    передать явно.
 
     Args:
         percussive: Ударная часть спектрограммы.
         sr: Частота дискретизации.
         hop_length: Шаг STFT.
         bpm: Темп в ударах в минуту.
-        first_beat: Время первой доли. ``None`` — начать с ``0.0``.
+        first_beat: Время первой доли. ``None`` — определить автоматически.
         duration: Длительность записи. ``None`` — оценить по спектрограмме.
 
     Returns:
@@ -419,7 +422,7 @@ def build_manual_grid(
         raise ValueError("duration должна быть положительной")
 
     if first_beat is None:
-        first_beat = 0.0
+        first_beat = detect_first_beat(spectrum, sr=sr, hop_length=hop_length)
     if not 0.0 <= first_beat < duration:
         first_beat = 0.0
 
