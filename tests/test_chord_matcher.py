@@ -172,6 +172,21 @@ def test_classify_beats_uses_bass(extended_templates):
 
     assert [beat.chord for beat in beats] == ["C", "Am7"]
 
+
+def test_passing_fourth_does_not_turn_major_into_sus4(extended_templates):
+    """Проходящая кварта не должна превращать C в Csus4."""
+    chroma = chroma_from_notes([0, 4, 5, 7])
+    chord, _ = classify_chroma(chroma, extended_templates)
+    assert chord == "C"
+
+
+def test_pure_sus4_is_still_recognized(extended_templates):
+    """Настоящий sus4 остаётся sus4, несмотря на штраф."""
+    chroma = chroma_from_notes([0, 5, 7])
+    chord, _ = classify_chroma(chroma, extended_templates)
+    assert chord == "Csus4"
+
+
 def test_negative_bass_weight_raises(extended_templates):
     """Отрицательный вес баса — ошибка."""
     with pytest.raises(ValueError):

@@ -20,7 +20,7 @@ E (терция) и т. д. Поэтому шаблон C-мажора выгл�
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional, Sequence
 
 import numpy as np
@@ -65,6 +65,15 @@ EXTENDED_CHORD_QUALITIES = (
 
 #: Название паузы / отсутствия аккорда.
 NO_CHORD = "N"
+
+#: Окно сглаживания: сколько соседних долей смотреть слева и справа.
+DEFAULT_SMOOTH_WINDOW = 1
+
+#: Относительный запас голосов для смены аккорда на слабой доле.
+DEFAULT_SMOOTH_MARGIN = 0.35
+
+#: Штраф за sus-аккорды: проходящие ноты часто дают ложные срабатывания.
+SUSPENDED_PENALTY = 0.15
 
 
 @dataclass(frozen=True, eq=False)
@@ -501,6 +510,10 @@ def classify_chroma(
 ) -> tuple[str, float]:
     """Выбрать аккорд, наиболее похожий на вектор хромы.
 
+    Для ``sus2``/``sus4`` применяется небольшой штраф: проходящие ноты
+    часто дают ложные срабатывания, и без штрафа sus-шаблон выигрывает у
+    обычного трезвучия.
+
     Args:
         chroma_vector: Вектор хромы длины 12.
         templates: Шаблоны аккордов.
@@ -528,6 +541,16 @@ def classify_chroma(
     usable, scores = score_templates(vector, templates)
     if not usable or scores.size == 0:
         return NO_CHORD, 0.0
+
+    # Проходящие ноты легко превращают трезвучие в sus2/sus4. Небольшой
+    # штраф оставляет sus только там, где он действительно подтверждён.
+    scores = scores - np.array(
+        [
+            SUSPENDED_PENALTY if _is_suspended_chord(template.name) else 0.0
+            for template in usable
+        ],
+        dtype=np.float64,
+    )
 
     bass = None
     if bass_vector is not None:
@@ -633,6 +656,182 @@ def classify_beats(
         )
 
     return result
+
+def _chord_root_name(chord: str) -> Optional[str]:
+    """Вернуть корень аккорда без качества.
+
+    Args:
+        chord: Название аккорда, например ``"C#m7"`` или ``"N"``.
+
+    Returns:
+        Название корня (``"C#"``) или ``None`` для паузы.
+    """
+    if chord == NO_CHORD:
+        return None
+
+    for note in sorted(NOTE_NAMES, key=len, reverse=True):
+        if chord.startswith(note):
+            return note
+    return None
+
+
+def _is_suspended_chord(chord: str) -> bool:
+    """Проверить, является ли аккорд задержанным (``sus2``/``sus4``).
+
+    Args:
+        chord: Название аккорда.
+
+    Returns:
+        ``True`` для аккордов с суффиксом ``sus2`` или ``sus4``.
+    """
+    return chord.endswith("sus2") or chord.endswith("sus4")
+
+
+def _collapse_suspended_runs(beat_chords: Sequence[BeatChord]) -> list[BeatChord]:
+    """Заменить sus-аккорды на обычный аккорд того же корня.
+
+    Проходящая нота часто превращает трезвучие в ``sus2``/``sus4`` на одну
+    долю. Если рядом с таким аккордом есть обычный аккорд с тем же корнем,
+    оба участка получают обычное название. Если обычного варианта нет,
+    аккорд считается настоящим и остаётся без изменений.
+
+    Args:
+        beat_chords: Аккорды по долям.
+
+    Returns:
+        Новый список :class:`BeatChord` с исправленными названиями.
+    """
+    result = list(beat_chords)
+    index = 0
+
+    while index < len(result):
+        if not _is_suspended_chord(result[index].chord):
+            index += 1
+            continue
+
+        root = _chord_root_name(result[index].chord)
+
+        start = index
+        while start > 0 and _chord_root_name(result[start - 1].chord) == root:
+            start -= 1
+
+        end = index + 1
+        while end < len(result) and _chord_root_name(result[end].chord) == root:
+            end += 1
+
+        run = result[start:end]
+        plain = [beat for beat in run if not _is_suspended_chord(beat.chord)]
+        if plain:
+            target = max(plain, key=lambda beat: beat.score).chord
+            for position in range(start, end):
+                if _is_suspended_chord(result[position].chord):
+                    result[position] = replace(result[position], chord=target)
+
+        index = end
+
+    return result
+
+
+def smooth_beat_chords(
+    beat_chords: Sequence[BeatChord],
+    beats_per_bar: int = rhythm.DEFAULT_BEATS_PER_BAR,
+    bar_offset: int = 0,
+    window: int = DEFAULT_SMOOTH_WINDOW,
+    downbeat_margin: float = 0.0,
+    weak_margin: float = DEFAULT_SMOOTH_MARGIN,
+) -> list[BeatChord]:
+    """Сгладить аккорды по долям с учётом границ тактов.
+
+    Для каждой доли собираются взвешенные голоса соседних долей в окне
+    ``window``. Вес голоса — уверенность соседней доли (``score``). Смена
+    аккорда на первой доле такта считается нормальной, а на слабой доле
+    принимается только при запасе голосов ``weak_margin``.
+
+    Паузы ``"N"`` не участвуют в голосовании, не заменяются и служат
+    границей: голоса не переносятся через паузу. В конце соседние
+    ``sus2``/``sus4`` с тем же корнем, что и обычный аккорд, заменяются
+    этим обычным аккордом.
+
+    Args:
+        beat_chords: Аккорды по долям.
+        beats_per_bar: Число долей в такте.
+        bar_offset: Индекс первой доли такта.
+        window: Число соседних долей слева и справа.
+        downbeat_margin: Минимальный относительный запас голосов для смены
+            аккорда на первой доле такта.
+        weak_margin: Минимальный относительный запас голосов для смены
+            аккорда на слабой доле.
+
+    Returns:
+        Новый список :class:`BeatChord` с исправленными названиями аккордов.
+        Времена, индексы и оценки исходных долей сохраняются.
+
+    Raises:
+        ValueError: Если параметры некорректны.
+    """
+    if beats_per_bar <= 0:
+        raise ValueError("beats_per_bar должен быть положительным")
+    if not 0 <= bar_offset < beats_per_bar:
+        raise ValueError("bar_offset должен быть от 0 до beats_per_bar - 1")
+    if window < 1:
+        raise ValueError("window должен быть не меньше 1")
+    if downbeat_margin < 0:
+        raise ValueError("downbeat_margin не может быть отрицательным")
+    if weak_margin < 0:
+        raise ValueError("weak_margin не может быть отрицательным")
+
+    beats = list(beat_chords)
+    if not beats:
+        return []
+
+    smoothed: list[BeatChord] = []
+
+    for index, beat in enumerate(beats):
+        if beat.chord == NO_CHORD:
+            smoothed.append(beat)
+            continue
+
+        votes: dict[str, float] = {beat.chord: max(float(beat.score), 0.0)}
+
+        for direction in (-1, 1):
+            for step in range(1, window + 1):
+                neighbor_index = index + direction * step
+                if not 0 <= neighbor_index < len(beats):
+                    break
+
+                neighbor = beats[neighbor_index]
+                if neighbor.chord == NO_CHORD:
+                    break
+
+                votes[neighbor.chord] = (
+                    votes.get(neighbor.chord, 0.0)
+                    + max(float(neighbor.score), 0.0)
+                )
+
+        candidate = max(votes, key=lambda chord: votes[chord])
+        if candidate == beat.chord:
+            smoothed.append(beat)
+            continue
+
+        # Сглаживание не должно само создавать sus-аккорд: если доля
+        # уверенно распознана как обычный аккорд, соседние проходящие ноты
+        # не должны превращать её в sus.
+        if _is_suspended_chord(candidate) and not _is_suspended_chord(beat.chord):
+            smoothed.append(beat)
+            continue
+
+        current_votes = votes.get(beat.chord, 0.0)
+        candidate_votes = votes[candidate]
+        is_downbeat = (index - bar_offset) % beats_per_bar == 0
+        margin = downbeat_margin if is_downbeat else weak_margin
+        accepted = candidate_votes >= current_votes * (1.0 + margin)
+
+        if accepted:
+            smoothed.append(replace(beat, chord=candidate))
+        else:
+            smoothed.append(beat)
+
+    return _collapse_suspended_runs(smoothed)
 
 
 def _merge_chord_segments(
@@ -771,6 +970,7 @@ def recognize_progression(
     max_chords_per_bar: int = 3,
     start_bpm: float = 100.0,
     bass_weight: float = 0.0,
+    smooth: bool = True,
 ) -> ProgressionResult:
     """Распознать аккордовую прогрессию по результатам задачи 1.
 
@@ -780,8 +980,10 @@ def recognize_progression(
     2. усреднение хромы внутри каждой доли;
     3. при ``bass_weight > 0`` — усреднение басовой хромы по долям;
     4. классификация аккорда каждой доли;
-    5. выбор сдвига тактовой сетки;
-    6. сборка 1–3 аккордов на такт.
+    5. выбор сдвига тактовой сетки по базовым трезвучиям — он устойчивее
+       расширенных аккордов;
+    6. сглаживание аккордов по долям с учётом границ тактов;
+    7. сборка 1–3 аккордов на такт.
 
     Args:
         analysis: Результат :func:`core.audio_processor.analyze_audio`.
@@ -793,11 +995,15 @@ def recognize_progression(
             автоматически по сменам аккордов.
         mode: ``"basic"`` — 24 трезвучия, ``"extended"`` — расширенный набор.
         n_harmonics: Число обертонов в шаблонах.
-        harmonic_decay: Скорость падения веса обертонов.
+        harmonic_decay: Скорость падения веса обертонов. Значение по
+            умолчанию 2.0 подобрано перебором на синтетических примерах и
+            проверено по устойчивости корней на реальном треке.
         max_chords_per_bar: Максимум аккордов в одном такте.
         start_bpm: Начальное предположение темпа для авторежима.
         bass_weight: Вес басовой хромы при выборе аккорда.
             ``0`` — не учитывать бас.
+        smooth: Сглаживать ли аккорды по долям. ``False`` отключает
+            сглаживание и сохраняет сырой результат классификации.
 
     Returns:
         :class:`ProgressionResult` с аккордами по тактам.
@@ -851,26 +1057,51 @@ def recognize_progression(
         duration=analysis.duration,
     )
 
-    templates = build_chord_templates(
+    basic_templates = build_chord_templates(
         n_harmonics=n_harmonics,
         harmonic_decay=harmonic_decay,
-        mode=mode,
+        mode="basic",
     )
-
-    beat_chords = classify_beats(
+    basic_beat_chords = classify_beats(
         beat_chroma,
         beat_result.beat_times,
-        templates,
+        basic_templates,
         duration=analysis.duration,
         beat_bass=beat_bass,
         bass_weight=bass_weight,
     )
 
+    if mode == "extended":
+        templates = build_chord_templates(
+            n_harmonics=n_harmonics,
+            harmonic_decay=harmonic_decay,
+            mode="extended",
+        )
+        beat_chords = classify_beats(
+            beat_chroma,
+            beat_result.beat_times,
+            templates,
+            duration=analysis.duration,
+            beat_bass=beat_bass,
+            bass_weight=bass_weight,
+        )
+    else:
+        beat_chords = basic_beat_chords
+
     if bar_offset is None:
+        # Сдвиг такта ищем по простым трезвучиям: расширенные аккорды
+        # меняются чаще и делают эту оценку менее устойчивой.
         bar_offset = rhythm.select_bar_offset(
-            [beat.chord for beat in beat_chords],
+            [beat.chord for beat in basic_beat_chords],
             beats_per_bar=beats_per_bar,
             beat_strengths=beat_result.beat_strengths,
+        )
+
+    if smooth:
+        beat_chords = smooth_beat_chords(
+            beat_chords,
+            beats_per_bar=beats_per_bar,
+            bar_offset=bar_offset,
         )
 
     bars = rhythm.group_beats_into_bars(
@@ -925,7 +1156,15 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         "--bass-weight",
         type=float,
         default=0.0,
-        help="Вес басовой хромы при выборе аккорда (0 — не учитывать)",
+        help="Вес басовой хромы при выборе аккорда (0 — не учитывать; "
+        "для extended рекомендуется 0.15)",
+    )
+
+    parser.add_argument(
+        "--no-smooth",
+        dest="smooth",
+        action="store_false",
+        help="Отключить сглаживание аккордов по долям",
     )
 
     parser.add_argument(
@@ -998,6 +1237,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         max_chords_per_bar=args.max_chords,
         start_bpm=args.start_bpm,
         bass_weight=args.bass_weight,
+        smooth=args.smooth,
     )
 
     print(f"Файл: {analysis.path}")
