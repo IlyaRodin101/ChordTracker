@@ -11,7 +11,7 @@ E (терция) и т. д. Поэтому шаблон C-мажора выгл�
 Путь распознавания:
 
 1. хроматограмма по долям (задача 1 + :mod:`core.rhythm`);
-2. косинусное сходство с 24 шаблонами мажорных и минорных трезвучий;
+2. косинусное сходство с шаблонами мажорных, минорных и расширенных аккордов;
 3. выбор лучшего шаблона для каждой доли;
 4. сдвиг тактовой сетки по сменам аккордов;
 5. один-три аккорда на такт для итоговой сетки.
@@ -50,6 +50,19 @@ BASIC_CHORD_INTERVALS = {
     "m": (0, 3, 7),  # минор
 }
 
+#: Расширенные качества аккордов: (суффикс, качество, интервалы).
+EXTENDED_CHORD_QUALITIES = (
+    ("", "maj", (0, 4, 7)),
+    ("m", "min", (0, 3, 7)),
+    ("7", "dom7", (0, 4, 7, 10)),
+    ("maj7", "maj7", (0, 4, 7, 11)),
+    ("m7", "min7", (0, 3, 7, 10)),
+    ("m7b5", "half_dim", (0, 3, 6, 10)),
+    ("dim7", "dim7", (0, 3, 6, 9)),
+    ("sus2", "sus2", (0, 2, 7)),
+    ("sus4", "sus4", (0, 5, 7)),
+)
+
 #: Название паузы / отсутствия аккорда.
 NO_CHORD = "N"
 
@@ -61,7 +74,9 @@ class ChordTemplate:
     Attributes:
         name: Название аккорда, например ``"C"``, ``"Am"`` или ``"N"``.
         root: Корень аккорда (0 = C, 1 = C#, ..., 11 = B). Для ``"N"`` — ``-1``.
-        quality: ``"maj"``, ``"min"`` или ``"none"``.
+        quality: Качество аккорда: ``"maj"``, ``"min"``, ``"dom7"``, ``"maj7"``,
+    ``"min7"``, ``"half_dim"``, ``"dim7"``, ``"sus2"``, ``"sus4"``
+    или ``"none"`` для ``"N"``.
         vector: Вектор длины 12 с весами нот и обертонов.
     """
 
@@ -268,6 +283,31 @@ def harmonic_pitch_offset(harmonic_number: int) -> int:
 
     return int(np.rint(12.0 * np.log2(float(harmonic_number))))
 
+def chord_pitch_classes(
+    root: int,
+    intervals: Sequence[int],
+) -> tuple[int, ...]:
+    """Вернуть уникальный набор классов высоты тона аккорда.
+
+    Используется для дедупликации: у dim7 корни C, D# и F# дают одно и то
+    же множество нот, поэтому шаблон нужен только один.
+
+    Args:
+        root: Корень аккорда (0 = C, ..., 11 = B).
+        intervals: Интервалы аккорда в полутонах.
+
+    Returns:
+        Отсортированный кортеж классов высоты тона.
+
+    Raises:
+        ValueError: Если корень вне диапазона или интервалы пусты.
+    """
+    if not 0 <= root <= 11:
+        raise ValueError("root должен быть от 0 до 11")
+    if not intervals:
+        raise ValueError("intervals не может быть пустым")
+
+    return tuple(sorted({(int(root) + int(interval)) % 12 for interval in intervals}))
 
 def build_chord_template(
     root: int,
@@ -327,31 +367,54 @@ def build_chord_template(
         vector /= norm
     return vector
 
-
 def build_chord_templates(
-    n_harmonics: int = 6,
-    harmonic_decay: float = 2.0,
-    include_no_chord: bool = True,
-) -> list[ChordTemplate]:
-    """Построить 24 шаблона мажорных и минорных трезвучий.
+        n_harmonics: int = 6,
+        harmonic_decay: float = 2.0,
+        include_no_chord: bool = True,
+        mode: str = "basic",
+    ) -> list[ChordTemplate]:
 
-    Для каждого из 12 корней создаются мажорный и минорный шаблоны. Если
-    ``include_no_chord`` истинно, в конец добавляется шаблон ``"N"`` с нулевым
-    вектором — он используется как метка паузы.
+    """Построить шаблоны аккордов для выбранного режима.
+
+    В режиме ``"basic"`` создаются 24 мажорных и минорных трезвучия.
+    В режиме ``"extended"`` добавляются септаккорды, sus и dim7. У dim7
+    остаётся только 3 различимых варианта из 12 корней, потому что его
+    ноты повторяются при сдвиге на 3 полутона. Если ``include_no_chord``
+    истинно, в конец добавляется шаблон ``"N"`` с нулевым вектором.
 
     Args:
         n_harmonics: Сколько обертонов учитывать в каждом шаблоне.
         harmonic_decay: Скорость падения веса обертонов.
         include_no_chord: Добавлять ли шаблон паузы ``"N"``.
+        mode: ``"basic"`` — 24 трезвучия, ``"extended"`` — расширенный набор.
 
     Returns:
-        Список :class:`ChordTemplate` длиной 24 или 25.
+        Список :class:`ChordTemplate`: 25 в ``basic`` и 100 в ``extended``.
+
+    Raises:
+        ValueError: Если режим неизвестен.
     """
+
+    if mode not in ("basic", "extended"):
+        raise ValueError("mode должен быть 'basic' или 'extended'")
+
+    if mode == "basic":
+        qualities = (
+            ("", "maj", BASIC_CHORD_INTERVALS[""]),
+            ("m", "min", BASIC_CHORD_INTERVALS["m"]),
+        )
+    else:
+        qualities = EXTENDED_CHORD_QUALITIES
+
     templates: list[ChordTemplate] = []
+    seen: set[tuple[str, tuple[int, ...]]] = set()
 
     for root in range(12):
-        for suffix, intervals in BASIC_CHORD_INTERVALS.items():
-            quality = "maj" if suffix == "" else "min"
+        for suffix, quality, intervals in qualities:
+            key = (quality, chord_pitch_classes(root, intervals))
+            if key in seen:
+                continue
+            seen.add(key)
             templates.append(
                 ChordTemplate(
                     name=NOTE_NAMES[root] + suffix,
@@ -465,7 +528,7 @@ def classify_beats(
 ) -> list[BeatChord]:
     """Определить аккорд для каждой доли.
 
-    Для каждой доли считается косинусное сходство с 24 шаблонами, и
+    Для каждой доли считается косинусное сходство со всеми шаблонами, и
     выбирается лучший. Если энергии в доле почти нет, ставится ``"N"``.
 
     Args:
@@ -678,7 +741,7 @@ def recognize_progression(
             берётся первая заметная атака ударной части.
         bar_offset: Ручной сдвиг первой доли такта. ``None`` — выбрать
             автоматически по сменам аккордов.
-        mode: ``"basic"`` — 24 трезвучия. ``"extended"`` появится в задаче 3.
+        mode: ``"basic"`` — 24 трезвучия, ``"extended"`` — расширенный набор.
         n_harmonics: Число обертонов в шаблонах.
         harmonic_decay: Скорость падения веса обертонов.
         max_chords_per_bar: Максимум аккордов в одном такте.
@@ -688,16 +751,13 @@ def recognize_progression(
         :class:`ProgressionResult` с аккордами по тактам.
 
     Raises:
-        ValueError: Если параметры некорректны или режим ещё не поддерживается.
+        ValueError: Если параметры некорректны .
         RuntimeError: Если не удалось построить ни одной доли.
     """
     if beats_per_bar <= 0:
         raise ValueError("beats_per_bar должен быть положительным")
-    if mode != "basic":
-        raise ValueError(
-            "В задаче 2 поддерживается только режим 'basic'; "
-            "расширенные аккорды появятся в задаче 3"
-        )
+    if mode not in ("basic", "extended"):
+        raise ValueError("mode должен быть 'basic' или 'extended'")
     if max_chords_per_bar <= 0:
         raise ValueError("max_chords_per_bar должен быть положительным")
     if bar_offset is not None and not 0 <= bar_offset < beats_per_bar:
@@ -733,7 +793,9 @@ def recognize_progression(
     templates = build_chord_templates(
         n_harmonics=n_harmonics,
         harmonic_decay=harmonic_decay,
+        mode=mode,
     )
+
     beat_chords = classify_beats(
         beat_chroma,
         beat_result.beat_times,
@@ -795,6 +857,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         default=rhythm.DEFAULT_BEATS_PER_BAR,
         help=f"Число долей в такте (по умолчанию {rhythm.DEFAULT_BEATS_PER_BAR})",
     )
+
     parser.add_argument(
         "--first-beat",
         type=float,
@@ -809,9 +872,9 @@ def _build_argument_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument(
         "--mode",
-        choices=("basic",),
+        choices=("basic", "extended"),
         default="basic",
-        help="Режим аккордов: basic — 24 трезвучия",
+        help="Режим аккордов: basic — 24 трезвучия, extended — джазовые качества",
     )
     parser.add_argument(
         "--max-chords",
