@@ -1,4 +1,4 @@
-"""Шаблоны аккордов и распознавание прогрессии (задача 2).
+"""Шаблоны аккордов и распознавание прогрессии (задачи 2–3).
 
 Аккорд здесь — это набор из 12 классов высоты тона. Мажорное трезвучие
 строится из интервалов ``0, 4, 7`` полутонов, минорное — ``0, 3, 7``.
@@ -496,24 +496,51 @@ def score_templates(
 def classify_chroma(
     chroma_vector: np.ndarray,
     templates: Sequence[ChordTemplate],
+    bass_vector: Optional[np.ndarray] = None,
+    bass_weight: float = 0.0,
 ) -> tuple[str, float]:
     """Выбрать аккорд, наиболее похожий на вектор хромы.
 
     Args:
         chroma_vector: Вектор хромы длины 12.
         templates: Шаблоны аккордов.
+        bass_vector: Вектор басовой хромы длины 12. ``None`` — не учитывать.
+        bass_weight: Вес бонуса за совпадение корня аккорда с сильной нотой
+            баса. ``0`` — не учитывать бас.
 
     Returns:
         Кортеж ``(название аккорда, оценка)``. Для тишины возвращается
         ``("N", 0.0)``.
+
+    Raises:
+        ValueError: Если размер хромы или баса не равен 12 либо
+            ``bass_weight`` отрицательный.
     """
+    if bass_weight < 0:
+        raise ValueError("bass_weight не может быть отрицательным")
+
     vector = np.asarray(chroma_vector, dtype=np.float64)
+    if vector.ndim != 1 or vector.size != 12:
+        raise ValueError("chroma_vector должен иметь длину 12")
     if float(np.linalg.norm(vector)) <= 0:
         return NO_CHORD, 0.0
 
     usable, scores = score_templates(vector, templates)
     if not usable or scores.size == 0:
         return NO_CHORD, 0.0
+
+    bass = None
+    if bass_vector is not None:
+        bass = np.asarray(bass_vector, dtype=np.float64)
+        if bass.ndim != 1 or bass.size != 12:
+            raise ValueError("bass_vector должен иметь длину 12")
+
+    if bass is not None and bass_weight > 0:
+        peak = float(np.max(bass))
+        if peak > 0:
+            for index, template in enumerate(usable):
+                if 0 <= template.root < 12:
+                    scores[index] += bass_weight * (bass[template.root] / peak)
 
     best = int(np.argmax(scores))
     return usable[best].name, float(scores[best])
@@ -525,6 +552,8 @@ def classify_beats(
     templates: Sequence[ChordTemplate],
     duration: Optional[float] = None,
     silence_threshold: float = 1e-8,
+    beat_bass: Optional[np.ndarray] = None,
+    bass_weight: float = 0.0,
 ) -> list[BeatChord]:
     """Определить аккорд для каждой доли.
 
@@ -537,6 +566,9 @@ def classify_beats(
         templates: Шаблоны аккордов.
         duration: Длительность записи для закрытия последней доли.
         silence_threshold: Норма хромы, ниже которой доля считается паузой.
+        beat_bass: Базовая хроматограмма по долям ``(12, n_beats)``
+            или ``None``.
+        bass_weight: Вес баса при выборе аккорда. ``0`` — не учитывать.
 
     Returns:
         Список :class:`BeatChord`.
@@ -553,6 +585,16 @@ def classify_beats(
         raise ValueError("beat_times должна содержать по времени на каждую долю")
     if silence_threshold < 0:
         raise ValueError("silence_threshold не может быть отрицательным")
+    if beat_bass is not None:
+        beat_bass = np.asarray(beat_bass, dtype=np.float64)
+        if (
+            beat_bass.ndim != 2
+            or beat_bass.shape[0] != 12
+            or beat_bass.shape[1] != chroma.shape[1]
+        ):
+            raise ValueError("beat_bass должна иметь форму (12, n_beats)")
+    if bass_weight < 0:
+        raise ValueError("bass_weight не может быть отрицательным")
 
     if times.size == 0:
         return []
@@ -569,11 +611,17 @@ def classify_beats(
     for index in range(times.size):
         end = float(times[index + 1]) if index + 1 < times.size else duration
         vector = chroma[:, index]
+
         if float(np.linalg.norm(vector)) <= silence_threshold:
             chord, score = NO_CHORD, 0.0
         else:
-            chord, score = classify_chroma(vector, templates)
-
+            bass_vector = beat_bass[:, index] if beat_bass is not None else None
+            chord, score = classify_chroma(
+                vector,
+                templates,
+                bass_vector=bass_vector,
+                bass_weight=bass_weight,
+            )
         result.append(
             BeatChord(
                 beat_index=index,
@@ -722,16 +770,18 @@ def recognize_progression(
     harmonic_decay: float = 2.0,
     max_chords_per_bar: int = 3,
     start_bpm: float = 100.0,
+    bass_weight: float = 0.0,
 ) -> ProgressionResult:
     """Распознать аккордовую прогрессию по результатам задачи 1.
 
-    Полный конвейер задачи 2:
+    Полный конвейер задач 2–3:
 
     1. автоопределение долей или ручная сетка по BPM;
     2. усреднение хромы внутри каждой доли;
-    3. классификация аккорда каждой доли;
-    4. выбор сдвига тактовой сетки;
-    5. сборка 1–3 аккордов на такт.
+    3. при ``bass_weight > 0`` — усреднение басовой хромы по долям;
+    4. классификация аккорда каждой доли;
+    5. выбор сдвига тактовой сетки;
+    6. сборка 1–3 аккордов на такт.
 
     Args:
         analysis: Результат :func:`core.audio_processor.analyze_audio`.
@@ -746,12 +796,14 @@ def recognize_progression(
         harmonic_decay: Скорость падения веса обертонов.
         max_chords_per_bar: Максимум аккордов в одном такте.
         start_bpm: Начальное предположение темпа для авторежима.
+        bass_weight: Вес басовой хромы при выборе аккорда.
+            ``0`` — не учитывать бас.
 
     Returns:
         :class:`ProgressionResult` с аккордами по тактам.
 
     Raises:
-        ValueError: Если параметры некорректны .
+        ValueError: Если параметры некорректны.
         RuntimeError: Если не удалось построить ни одной доли.
     """
     if beats_per_bar <= 0:
@@ -762,6 +814,8 @@ def recognize_progression(
         raise ValueError("max_chords_per_bar должен быть положительным")
     if bar_offset is not None and not 0 <= bar_offset < beats_per_bar:
         raise ValueError("bar_offset должен быть от 0 до beats_per_bar - 1")
+    if bass_weight < 0:
+        raise ValueError("bass_weight не может быть отрицательным")
 
     if bpm is None:
         beat_result = rhythm.detect_beats(
@@ -782,7 +836,14 @@ def recognize_progression(
 
     if beat_result.beat_times.size == 0:
         raise RuntimeError("Не удалось найти ни одной доли")
-
+    beat_bass = None
+    if bass_weight > 0:
+        beat_bass = rhythm.average_chroma_per_beat(
+            analysis.bass_chroma,
+            analysis.times,
+            beat_result.beat_times,
+            duration=analysis.duration,
+        )
     beat_chroma = rhythm.average_chroma_per_beat(
         analysis.chroma,
         analysis.times,
@@ -801,6 +862,8 @@ def recognize_progression(
         beat_result.beat_times,
         templates,
         duration=analysis.duration,
+        beat_bass=beat_bass,
+        bass_weight=bass_weight,
     )
 
     if bar_offset is None:
@@ -836,13 +899,13 @@ def recognize_progression(
 
 
 def _build_argument_parser() -> argparse.ArgumentParser:
-    """Создать парсер аргументов для консольной проверки задачи 2.
+    """Создать парсер аргументов для консольной проверки задач 2–3.
 
     Returns:
         Настроенный :class:`argparse.ArgumentParser`.
     """
     parser = argparse.ArgumentParser(
-        description="Распознавание аккордов по тактам (задача 2).",
+        description="Распознавание аккордов по тактам (задачи 2–3).",
     )
     parser.add_argument("audio", help="Путь к аудиофайлу (.wav, .mp3, ...)")
     parser.add_argument(
@@ -856,6 +919,13 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         type=int,
         default=rhythm.DEFAULT_BEATS_PER_BAR,
         help=f"Число долей в такте (по умолчанию {rhythm.DEFAULT_BEATS_PER_BAR})",
+    )
+
+    parser.add_argument(
+        "--bass-weight",
+        type=float,
+        default=0.0,
+        help="Вес басовой хромы при выборе аккорда (0 — не учитывать)",
     )
 
     parser.add_argument(
@@ -904,7 +974,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
 
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
-    """Точка входа консольной проверки задачи 2.
+    """Точка входа консольной проверки задач 2–3.
 
     Args:
         argv: Аргументы без имени программы. ``None`` — ``sys.argv[1:]``.
@@ -927,6 +997,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         harmonic_decay=args.decay,
         max_chords_per_bar=args.max_chords,
         start_bpm=args.start_bpm,
+        bass_weight=args.bass_weight,
     )
 
     print(f"Файл: {analysis.path}")
