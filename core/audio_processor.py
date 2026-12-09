@@ -521,7 +521,7 @@ def _build_argument_parser() -> argparse.ArgumentParser:
         Настроенный :class:`argparse.ArgumentParser`.
     """
     parser = argparse.ArgumentParser(
-        description="Распознавание аккордов по тактам (задачи 2–3).",
+        description="Анализ аудио: STFT, HPSS и хроматограммы (задача 1).",
     )
     parser.add_argument("audio", help="Путь к аудиофайлу (.wav, .mp3, ...)")
     parser.add_argument(
